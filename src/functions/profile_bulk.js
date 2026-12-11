@@ -21,7 +21,13 @@ const BULK_RESERVED_PATHS = new Set([
     'legal', 'developer', 'web', 'api', 'challenge', 'emails', 'nametag', 'oauth'
 ]);
 
-const bulkState = { running: false, cancelled: false };
+const bulkState = { running: false, cancelled: false, errors: [], failedDownloads: 0 };
+
+function bulkFail(section, err) {
+    const reason = err?.message || err?.error || err?.details || String(err);
+    console.error('[IG Helper bulk]', section, err);
+    bulkState.errors.push(`${section}: ${reason}`);
+}
 
 function bulkSleep(min, max) {
     return new Promise(resolve => setTimeout(resolve, min + Math.random() * (max - min)));
@@ -39,7 +45,7 @@ function bulkSetStatus(text) {
         $panel = $(
             '<div id="IG_BULK_STATUS" style="position:fixed;right:16px;bottom:16px;z-index:99999;' +
             'background:#111;color:#fff;padding:12px 14px;border-radius:8px;font-size:13px;' +
-            'max-width:340px;box-shadow:0 2px 12px rgba(0,0,0,.5);line-height:1.4">' +
+            'max-width:380px;white-space:pre-line;box-shadow:0 2px 12px rgba(0,0,0,.5);line-height:1.4">' +
             '<div class="IG_BULK_TEXT"></div>' +
             '<button class="IG_BULK_CANCEL" style="margin-top:8px;cursor:pointer">Cancel</button></div>'
         );
@@ -92,7 +98,8 @@ function bulkDownloadFile(url, name) {
             name,
             onload: () => resolve(true),
             onerror: (err) => {
-                logger('bulk download failed', name, err);
+                bulkState.failedDownloads++;
+                if (bulkState.failedDownloads <= 3) bulkFail(`download ${name}`, err);
                 resolve(false);
             },
             ontimeout: () => resolve(false)
@@ -184,6 +191,8 @@ export async function onProfileBulkDownload() {
 
     bulkState.running = true;
     bulkState.cancelled = false;
+    bulkState.errors = [];
+    bulkState.failedDownloads = 0;
     const base = `ig-helper/${username}`;
     const summary = { posts: 0, files: 0, stories: 0, highlights: 0, highlightItems: 0 };
 
@@ -199,7 +208,7 @@ export async function onProfileBulkDownload() {
             profile = info?.data?.user || null;
         }
         catch (err) {
-            logger('bulk web_profile_info failed', err);
+            bulkFail('bio (web_profile_info)', err);
         }
 
         if (profile) {
@@ -253,17 +262,43 @@ export async function onProfileBulkDownload() {
             if (avatar) await bulkDownloadFile(avatar, `${base}/avatar.jpg`);
         }
         catch (err) {
-            logger('bulk avatar failed', err);
+            bulkFail('avatar', err);
         }
 
         /* ---------- posts ---------- */
         const postIndex = [];
         let maxId = '';
+        // Two known web endpoints for the user feed; the first one that answers is used for every page.
+        const feedPaths = [
+            `/api/v1/feed/user/${encodeURIComponent(username)}/username/`,
+            `/api/v1/feed/user/${userId}/`
+        ];
+        let feedPath = null;
+        try {
         do {
             if (bulkState.cancelled) break;
 
-            const query = `/api/v1/feed/user/${userId}/?count=12${maxId ? '&max_id=' + encodeURIComponent(maxId) : ''}`;
-            const page = await bulkGetJSON(query);
+            const suffix = `?count=12${maxId ? '&max_id=' + encodeURIComponent(maxId) : ''}`;
+            let page = null;
+            if (feedPath) {
+                page = await bulkGetJSON(feedPath + suffix);
+            }
+            else {
+                let lastErr = null;
+                for (const candidate of feedPaths) {
+                    try {
+                        page = await bulkGetJSON(candidate + suffix);
+                        feedPath = candidate;
+                        break;
+                    }
+                    catch (err) {
+                        if (err?.message === 'RATE_LIMIT') throw err;
+                        lastErr = err;
+                        bulkFail(`posts via ${candidate}`, err);
+                    }
+                }
+                if (!feedPath) throw lastErr || new Error('no feed endpoint worked');
+            }
 
             for (const item of page.items || []) {
                 if (bulkState.cancelled) break;
@@ -306,6 +341,11 @@ export async function onProfileBulkDownload() {
             maxId = page.more_available ? page.next_max_id : '';
             await bulkSleep(1500, 3000);
         } while (maxId);
+        }
+        catch (err) {
+            if (err?.message === 'RATE_LIMIT') throw err;
+            bulkFail('posts', err);
+        }
 
         if (postIndex.length) {
             await bulkDownloadText(JSON.stringify(postIndex, null, 2), `${base}/posts.json`);
@@ -330,7 +370,8 @@ export async function onProfileBulkDownload() {
                 }
             }
             catch (err) {
-                logger('bulk stories failed', err);
+                if (err?.message === 'RATE_LIMIT') throw err;
+                bulkFail('stories', err);
             }
         }
 
@@ -371,7 +412,7 @@ export async function onProfileBulkDownload() {
                     }
                     catch (err) {
                         if (err?.message === 'RATE_LIMIT') throw err;
-                        logger('bulk highlight failed', highlightId, err);
+                        bulkFail(`highlight ${highlightId}`, err);
                     }
 
                     await bulkSleep(1500, 3000);
@@ -379,13 +420,18 @@ export async function onProfileBulkDownload() {
             }
             catch (err) {
                 if (err?.message === 'RATE_LIMIT') throw err;
-                logger('bulk highlights failed', err);
+                bulkFail('highlights', err);
             }
         }
 
+        const problems = bulkState.errors.length
+            ? `\n\nProblems (${bulkState.failedDownloads} failed downloads):\n- ` + bulkState.errors.slice(0, 6).join('\n- ') + '\nSee the browser console (F12) for details.'
+            : '';
         bulkCloseStatus(
             `${bulkState.cancelled ? 'Cancelled' : 'Done'}: @${username}\n` +
-            `${summary.posts} posts, ${summary.stories} stories, ${summary.highlights} highlights (${summary.highlightItems} items), ${summary.files} files.`
+            `${summary.posts} posts, ${summary.stories} stories, ${summary.highlights} highlights (${summary.highlightItems} items), ${summary.files} files.` +
+            problems,
+            bulkState.errors.length ? 60000 : 8000
         );
     }
     catch (err) {
