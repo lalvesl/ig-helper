@@ -312,7 +312,7 @@ export function showDebugDOM() {
     $span.append(`<button style="margin: 3px;" class="IG_DISPLAY_DOM_TREE"><a>${_i18n('SHOW_DOM_TREE')}</a></button>`);
     $span.append(`<button style="margin: 3px;" class="IG_SELECT_DOM_TREE"><a>${_i18n('SELECT_AND_COPY')}</a></button>`);
     $span.append(`<button style="margin: 3px;" class="IG_DOWNLOAD_DOM_TREE"><a>${_i18n('DOWNLOAD_DOM_TREE')}</a></button><br/>`);
-    $span.append(`<button style="margin: 3px;" class="IG_REPORT_GITHUB"><a href="https://github.com/SN-Koarashi/ig-helper/issues" target="_blank">${_i18n('REPORT_GITHUB')}</a></button>`);
+    $span.append(`<button style="margin: 3px;" class="IG_REPORT_GITHUB"><a href="https://github.com/lalvesl/ig-helper/issues" target="_blank">${_i18n('REPORT_GITHUB')}</a></button>`);
     $span.append(`<button style="margin: 3px;" class="IG_REPORT_DISCORD"><a href="https://discord.gg/q3KT4hdq8x" target="_blank">${_i18n('REPORT_DISCORD')}</a></button>`);
 }
 
@@ -331,6 +331,6 @@ export function showFeedbackDOM() {
     $popupBody.append(`<span style="display:block;text-align:center;">`);
     const $span = $popupBody.find('span').last();
     $span.append(`<button style="margin: 3px;" class="IG_REPORT_FORK"><a href="https://greasyfork.org/en/scripts/404535-ig-helper/feedback" target="_blank">${_i18n('REPORT_FORK')}</a></button>`);
-    $span.append(`<button style="margin: 3px;" class="IG_REPORT_GITHUB"><a href="https://github.com/SN-Koarashi/ig-helper/issues" target="_blank">${_i18n('REPORT_GITHUB')}</a></button>`);
+    $span.append(`<button style="margin: 3px;" class="IG_REPORT_GITHUB"><a href="https://github.com/lalvesl/ig-helper/issues" target="_blank">${_i18n('REPORT_GITHUB')}</a></button>`);
     $span.append(`<button style="margin: 3px;" class="IG_REPORT_DISCORD"><a href="https://discord.gg/q3KT4hdq8x" target="_blank">${_i18n('REPORT_DISCORD')}</a></button>`);
 }
