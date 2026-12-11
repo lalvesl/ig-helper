@@ -2,6 +2,7 @@ import { locale_manifest, PARENT_CHILD_MAPPING, state, SVG, USER_SETTING, $body 
 import { callNotification, getPlatformModifierKey, logger, reloadScript } from "./general";
 import { _i18n } from "./i18n";
 import { showRenameFormatEditor } from "./rename_format";
+import { onProfileBulkDownload } from "../functions/profile_bulk";
 /*! ESLINT IMPORT END !*/
 
 /**
@@ -64,6 +65,12 @@ export function registerMenuCommand() {
         showSetting();
     }, {
         accessKey: "w"
+    }));
+
+    state.registerMenuIds.push(GM_registerMenuCommand('Download entire profile (posts, stories, highlights, bio)', () => {
+        onProfileBulkDownload();
+    }, {
+        accessKey: "a"
     }));
 
     state.registerMenuIds.push(GM_registerMenuCommand(_i18n('HOTKEY_KEY_SETTINGS_KEY'), () => {
