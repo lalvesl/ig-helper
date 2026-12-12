@@ -1,5 +1,5 @@
-import { getUserId, getStories, getHighlightStories, getUserHighSizeProfile } from "../utils/api";
-import { logger, getAppID, getCookie, triggerDownload } from "../utils/general";
+import { getUserId, getStories, getHighlightStories, getUserHighSizeProfile, buildGraphQLData } from "../utils/api";
+import { logger, triggerDownload } from "../utils/general";
 /*! ESLINT IMPORT END !*/
 
 /**
@@ -12,14 +12,35 @@ import { logger, getAppID, getCookie, triggerDownload } from "../utils/general";
  *   ig-helper/<username>/stories/<date>_<id>.jpg|mp4   (active stories only)
  *   ig-helper/<username>/highlights/<title>/<date>_<id>.jpg|mp4
  *
- * It goes slowly on purpose (random pauses between requests) so Instagram does not
- * rate-limit the account. Private profiles you do not follow are skipped.
+ * Everything goes through the same GraphQL endpoint the Instagram web app uses (the REST /api/v1
+ * profile endpoints answer 404 to userscripts). It goes slowly on purpose (random pauses between
+ * requests) so Instagram does not rate-limit the account.
  */
 
 const BULK_RESERVED_PATHS = new Set([
     'explore', 'reels', 'reel', 'p', 'stories', 'direct', 'accounts', 'tv', 'about',
     'legal', 'developer', 'web', 'api', 'challenge', 'emails', 'nametag', 'oauth'
 ]);
+
+const BULK_POSTS_CRN = 'comet.igweb.PolarisProfilePostsTabRoute';
+
+const BULK_POSTS_DATA = {
+    count: 12,
+    include_reel_media_seen_timestamp: true,
+    include_relationship_info: true,
+    latest_besties_reel_media: true,
+    latest_reel_media: true
+};
+
+const BULK_POSTS_RELAY = {
+    __relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider: true,
+    __relay_internal__pv__PolarisLinksInMediaEnabledrelayprovider: false,
+    __relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider: true,
+    __relay_internal__pv__PolarisShortDramaEnabledrelayprovider: true,
+    __relay_internal__pv__PolarisSEOIsCrawlerrelayprovider: false,
+    __relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider: false,
+    __relay_internal__pv__PolarisReelsRecoDebugOverlayEnabledrelayprovider: false
+};
 
 const bulkState = { running: false, cancelled: false, errors: [], failedDownloads: 0 };
 
@@ -65,44 +86,40 @@ function bulkCloseStatus(text, delay = 8000) {
 }
 
 /**
- * Instagram's /api/v1 endpoints are picky: they expect a same-origin browser request (Origin, Referer,
- * Sec-Fetch-* headers) plus the web app headers. A plain page fetch() sends all of that, which
- * GM_xmlhttpRequest does not, so it is used here instead.
+ * Run one of the web app's GraphQL queries and resolve with the parsed JSON.
  */
-async function bulkGetJSON(path) {
-    let claim = '0';
-    try {
-        claim = sessionStorage.getItem('www-claim-v2') || '0';
-    }
-    catch (e) {
-        logger('bulk: sessionStorage unavailable', e);
-    }
+function bulkGraphQL(docId, variables, friendlyName, crn) {
+    return new Promise((resolve, reject) => {
+        const api = buildGraphQLData(docId, variables, friendlyName, crn || null, null);
 
-    const res = await fetch(new URL(path, window.location.origin).href, {
-        method: 'GET',
-        credentials: 'include',
-        headers: {
-            'Accept': '*/*',
-            'X-IG-App-ID': getAppID() || '936619743392459',
-            'X-CSRFToken': getCookie('csrftoken') || '',
-            'X-Requested-With': 'XMLHttpRequest',
-            'X-Asbd-ID': '359341',
-            'X-IG-WWW-Claim': claim
-        }
+        GM_xmlhttpRequest({
+            method: 'POST',
+            url: api.url,
+            data: api.body,
+            headers: api.headers,
+            onload: (res) => {
+                const text = res.responseText || '';
+                if (res.status === 429) return reject(new Error('RATE_LIMIT'));
+
+                let obj;
+                try {
+                    obj = JSON.parse(text);
+                }
+                catch (err) {
+                    return reject(new Error(`${friendlyName}: HTTP ${res.status}, not JSON: ${text.slice(0, 100).replace(/\s+/g, ' ')}`));
+                }
+
+                if (res.status < 200 || res.status >= 300) {
+                    return reject(new Error(`${friendlyName}: HTTP ${res.status}`));
+                }
+                if (obj?.errors?.length && !obj.data) {
+                    return reject(new Error(`${friendlyName}: ${JSON.stringify(obj.errors).slice(0, 150)}`));
+                }
+                resolve(obj);
+            },
+            onerror: () => reject(new Error(`${friendlyName}: network error`))
+        });
     });
-
-    if (res.status === 429) throw new Error('RATE_LIMIT');
-
-    const text = await res.text();
-    const preview = text.slice(0, 120).replace(/\s+/g, ' ');
-    if (!res.ok) throw new Error(`HTTP ${res.status} ${preview}`);
-
-    try {
-        return JSON.parse(text);
-    }
-    catch (err) {
-        throw new Error(`not JSON: ${preview}`);
-    }
 }
 
 function bulkDownloadFile(url, name) {
@@ -183,7 +200,7 @@ function bulkDate(timestamp) {
 
 /**
  * onProfileBulkDownload
- * @description Download bio, avatar, every post (media + caption) and active stories of the open profile.
+ * @description Download bio, avatar, every post (media + caption), active stories and highlights of the open profile.
  *
  * @return {Promise<void>}
  */
@@ -199,7 +216,7 @@ export async function onProfileBulkDownload() {
         return;
     }
 
-    if (!confirm(`Download everything from @${username}?\n\nBio, avatar, all posts (with captions) and active stories.\nThis can take a long time and creates many files.`)) {
+    if (!confirm(`Download everything from @${username}?\n\nBio, avatar, all posts (with captions), active stories and highlights.\nThis can take a long time and creates many files.`)) {
         return;
     }
 
@@ -213,65 +230,82 @@ export async function onProfileBulkDownload() {
     try {
         bulkSetStatus(`@${username}: resolving profile...`);
         const userInfo = await getUserId(username);
-        const userId = userInfo.user.pk ?? userInfo.user.id;
+        const userId = String(userInfo.user.pk ?? userInfo.user.id);
 
         /* ---------- bio / profile info ---------- */
         let profile = null;
         try {
-            const info = await bulkGetJSON(`/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`);
-            profile = info?.data?.user || null;
+            const resp = await bulkGraphQL(
+                '29442174885450179',
+                {
+                    enable_integrity_filters: true,
+                    id: userId,
+                    __relay_internal__pv__PolarisCannesGuardianExperienceEnabledrelayprovider: true,
+                    __relay_internal__pv__PolarisCASB976ProfileEnabledrelayprovider: false,
+                    __relay_internal__pv__PolarisProfileInformTreatmentBannerEnabledrelayprovider: false,
+                    __relay_internal__pv__PolarisWebSchoolsEnabledrelayprovider: false,
+                    __relay_internal__pv__PolarisProfileRingsGradientEnabledrelayprovider: true,
+                    __relay_internal__pv__PolarisLegalReportEnabledrelayprovider: false,
+                    __relay_internal__pv__PolarisRepostsConsumptionEnabledrelayprovider: false,
+                    __relay_internal__pv__PolarisShortDramaEnabledrelayprovider: true
+                },
+                'PolarisProfilePageContentQuery'
+            );
+            profile = resp?.data?.user || null;
+            if (!profile) throw new Error('PolarisProfilePageContentQuery: no data.user in response');
         }
         catch (err) {
-            bulkFail('bio (web_profile_info)', err);
+            if (err?.message === 'RATE_LIMIT') throw err;
+            bulkFail('bio', err);
         }
 
         if (profile) {
+            const links = (profile.bio_links || []).map(l => l.url || l.lynx_url).filter(Boolean);
             const lines = [
-                `Username: ${profile.username}`,
+                `Username: ${profile.username || username}`,
                 `Name: ${profile.full_name || ''}`,
                 `Verified: ${!!profile.is_verified}`,
                 `Private: ${!!profile.is_private}`,
-                `Category: ${profile.category_name || ''}`,
+                `Category: ${profile.category || ''}`,
                 `Link: ${profile.external_url || ''}`,
-                `Followers: ${profile.edge_followed_by?.count ?? ''}`,
-                `Following: ${profile.edge_follow?.count ?? ''}`,
-                `Posts: ${profile.edge_owner_to_timeline_media?.count ?? ''}`,
+                `Bio links: ${links.join(' , ')}`,
+                `Followers: ${profile.follower_count ?? ''}`,
+                `Following: ${profile.following_count ?? ''}`,
+                `Posts: ${profile.media_count ?? ''}`,
                 '',
                 'Bio:',
                 profile.biography || ''
             ];
             await bulkDownloadText(lines.join('\n'), `${base}/profile.txt`);
             await bulkDownloadText(JSON.stringify({
-                id: profile.id,
-                username: profile.username,
+                id: userId,
+                username: profile.username || username,
                 full_name: profile.full_name,
                 biography: profile.biography,
                 external_url: profile.external_url,
-                category_name: profile.category_name,
+                bio_links: links,
+                category: profile.category,
                 is_verified: profile.is_verified,
                 is_private: profile.is_private,
-                followers: profile.edge_followed_by?.count,
-                following: profile.edge_follow?.count,
-                posts: profile.edge_owner_to_timeline_media?.count,
+                followers: profile.follower_count,
+                following: profile.following_count,
+                posts: profile.media_count,
                 fetched_at: new Date().toISOString()
             }, null, 2), `${base}/profile.json`);
-
-            if (profile.is_private && !profile.followed_by_viewer && !profile.is_self) {
-                bulkCloseStatus(`@${username} is private and you do not follow it. Only the bio was saved.`);
-                return;
-            }
         }
 
         /* ---------- avatar ---------- */
         bulkSetStatus(`@${username}: avatar...`);
         try {
-            let avatar = null;
-            try {
-                avatar = await getUserHighSizeProfile(userId);
-            }
-            // eslint-disable-next-line no-unused-vars
-            catch (err) {
-                avatar = profile?.profile_pic_url_hd || userInfo.user.profile_pic_url;
+            let avatar = profile?.hd_profile_pic_url_info?.url || null;
+            if (!avatar) {
+                try {
+                    avatar = await getUserHighSizeProfile(userId);
+                }
+                // eslint-disable-next-line no-unused-vars
+                catch (err) {
+                    avatar = profile?.profile_pic_url || userInfo.user.profile_pic_url;
+                }
             }
             if (avatar) await bulkDownloadFile(avatar, `${base}/avatar.jpg`);
         }
@@ -281,84 +315,92 @@ export async function onProfileBulkDownload() {
 
         /* ---------- posts ---------- */
         const postIndex = [];
-        let maxId = '';
-        // Two known web endpoints for the user feed; the first one that answers is used for every page.
-        const feedPaths = [
-            `/api/v1/feed/user/${encodeURIComponent(username)}/username/`,
-            `/api/v1/feed/user/${userId}/`
-        ];
-        let feedPath = null;
+        const seenCodes = new Set();
         try {
-        do {
-            if (bulkState.cancelled) break;
-
-            const suffix = `?count=12${maxId ? '&max_id=' + encodeURIComponent(maxId) : ''}`;
-            let page = null;
-            if (feedPath) {
-                page = await bulkGetJSON(feedPath + suffix);
-            }
-            else {
-                let lastErr = null;
-                for (const candidate of feedPaths) {
-                    try {
-                        page = await bulkGetJSON(candidate + suffix);
-                        feedPath = candidate;
-                        break;
-                    }
-                    catch (err) {
-                        if (err?.message === 'RATE_LIMIT') throw err;
-                        lastErr = err;
-                        bulkFail(`posts via ${candidate}`, err);
-                    }
-                }
-                if (!feedPath) throw lastErr || new Error('no feed endpoint worked');
-            }
-
-            for (const item of page.items || []) {
+            let after = null;
+            do {
                 if (bulkState.cancelled) break;
 
-                const code = item.code || item.pk;
-                const folder = `${base}/posts/${bulkDate(item.taken_at)}_${code}`;
-                const caption = item.caption?.text || '';
-                const files = bulkCollectMedia(item);
-                const saved = [];
+                const resp = after === null
+                    ? await bulkGraphQL(
+                        '30256722173933552',
+                        { data: BULK_POSTS_DATA, username, ...BULK_POSTS_RELAY },
+                        'PolarisProfilePostsQuery'
+                    )
+                    : await bulkGraphQL(
+                        '29992045333816371',
+                        {
+                            after,
+                            before: null,
+                            data: BULK_POSTS_DATA,
+                            first: 12,
+                            include_multi_captions: true,
+                            last: null,
+                            pass_links_in_media_enabled: false,
+                            pass_product_tag_indicator_enabled: true,
+                            username,
+                            ...BULK_POSTS_RELAY
+                        },
+                        'PolarisProfilePostsTabContentQuery_connection',
+                        BULK_POSTS_CRN
+                    );
 
-                bulkSetStatus(`@${username}: post ${summary.posts + 1} (${code})\nfiles saved: ${summary.files}`);
+                const connection = resp?.data?.xdt_api__v1__feed__user_timeline_graphql_connection;
+                if (!connection) throw new Error('posts: unexpected response (no timeline connection)');
 
-                for (let i = 0; i < files.length; i++) {
-                    const name = `${String(i + 1).padStart(2, '0')}.${files[i].ext}`;
-                    if (await bulkDownloadFile(files[i].url, `${folder}/${name}`)) {
-                        saved.push(name);
-                        summary.files++;
+                for (const edge of connection.edges || []) {
+                    if (bulkState.cancelled) break;
+
+                    const item = edge.node;
+                    const code = item.code || item.pk;
+                    if (seenCodes.has(code)) continue;
+                    seenCodes.add(code);
+
+                    const folder = `${base}/posts/${bulkDate(item.taken_at)}_${code}`;
+                    const caption = item.caption?.text || '';
+                    const files = bulkCollectMedia(item);
+                    const saved = [];
+
+                    bulkSetStatus(`@${username}: post ${summary.posts + 1} (${code})\nfiles saved: ${summary.files}`);
+
+                    for (let i = 0; i < files.length; i++) {
+                        const name = `${String(i + 1).padStart(2, '0')}.${files[i].ext}`;
+                        if (await bulkDownloadFile(files[i].url, `${folder}/${name}`)) {
+                            saved.push(name);
+                            summary.files++;
+                        }
+                        await bulkSleep(300, 800);
                     }
-                    await bulkSleep(300, 800);
+
+                    if (caption) {
+                        await bulkDownloadText(caption, `${folder}/caption.txt`);
+                    }
+
+                    postIndex.push({
+                        code,
+                        pk: item.pk,
+                        url: `https://www.instagram.com/p/${code}/`,
+                        taken_at: item.taken_at,
+                        date: bulkDate(item.taken_at),
+                        caption,
+                        like_count: item.like_count,
+                        comment_count: item.comment_count,
+                        files: saved
+                    });
+                    summary.posts++;
                 }
 
-                if (caption) {
-                    await bulkDownloadText(caption, `${folder}/caption.txt`);
-                }
-
-                postIndex.push({
-                    code,
-                    pk: item.pk,
-                    url: `https://www.instagram.com/p/${code}/`,
-                    taken_at: item.taken_at,
-                    date: bulkDate(item.taken_at),
-                    caption,
-                    like_count: item.like_count,
-                    comment_count: item.comment_count,
-                    files: saved
-                });
-                summary.posts++;
-            }
-
-            maxId = page.more_available ? page.next_max_id : '';
-            await bulkSleep(1500, 3000);
-        } while (maxId);
+                after = connection.page_info?.has_next_page ? connection.page_info.end_cursor : null;
+                await bulkSleep(1500, 3000);
+            } while (after);
         }
         catch (err) {
             if (err?.message === 'RATE_LIMIT') throw err;
             bulkFail('posts', err);
+        }
+
+        if (profile?.is_private && summary.posts === 0) {
+            bulkState.errors.push('profile is private and you do not seem to follow it: no posts available');
         }
 
         if (postIndex.length) {
@@ -393,8 +435,18 @@ export async function onProfileBulkDownload() {
         if (!bulkState.cancelled) {
             bulkSetStatus(`@${username}: highlights...`);
             try {
-                const trayData = await bulkGetJSON(`/api/v1/highlights/${userId}/highlights_tray/`);
-                const tray = trayData?.tray || [];
+                const tray = [];
+                let trayAfter = null;
+                do {
+                    const vars = { first: '12', user_id: userId };
+                    if (trayAfter) vars.after = trayAfter;
+                    const resp = await bulkGraphQL('29801247896135976', vars, 'PolarisProfileStoryHighlightsTrayContentQuery');
+                    const highlights = resp?.data?.highlights;
+                    if (!highlights) throw new Error('highlights: unexpected response (no data.highlights)');
+                    for (const edge of highlights.edges || []) tray.push(edge.node);
+                    trayAfter = highlights.page_info?.has_next_page ? highlights.page_info.end_cursor : null;
+                } while (trayAfter && !bulkState.cancelled);
+
                 const usedNames = new Set();
 
                 for (let h = 0; h < tray.length; h++) {
