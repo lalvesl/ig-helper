@@ -64,31 +64,45 @@ function bulkCloseStatus(text, delay = 8000) {
     setTimeout(() => $('#IG_BULK_STATUS').remove(), delay);
 }
 
-function bulkGetJSON(path) {
-    return new Promise((resolve, reject) => {
-        GM_xmlhttpRequest({
-            method: 'GET',
-            url: new URL(path, window.location.origin).href,
-            headers: {
-                'Accept': 'application/json',
-                'X-IG-App-ID': getAppID() || '0',
-                'X-CSRFToken': getCookie('csrftoken') || '',
-                'X-Requested-With': 'XMLHttpRequest',
-                'X-Asbd-ID': '359341'
-            },
-            onload: (res) => {
-                if (res.status === 429) return reject(new Error('RATE_LIMIT'));
-                if (res.status < 200 || res.status >= 300) return reject(new Error('HTTP ' + res.status));
-                try {
-                    resolve(JSON.parse(res.responseText));
-                }
-                catch (err) {
-                    reject(err);
-                }
-            },
-            onerror: reject
-        });
+/**
+ * Instagram's /api/v1 endpoints are picky: they expect a same-origin browser request (Origin, Referer,
+ * Sec-Fetch-* headers) plus the web app headers. A plain page fetch() sends all of that, which
+ * GM_xmlhttpRequest does not, so it is used here instead.
+ */
+async function bulkGetJSON(path) {
+    let claim = '0';
+    try {
+        claim = sessionStorage.getItem('www-claim-v2') || '0';
+    }
+    catch (e) {
+        logger('bulk: sessionStorage unavailable', e);
+    }
+
+    const res = await fetch(new URL(path, window.location.origin).href, {
+        method: 'GET',
+        credentials: 'include',
+        headers: {
+            'Accept': '*/*',
+            'X-IG-App-ID': getAppID() || '936619743392459',
+            'X-CSRFToken': getCookie('csrftoken') || '',
+            'X-Requested-With': 'XMLHttpRequest',
+            'X-Asbd-ID': '359341',
+            'X-IG-WWW-Claim': claim
+        }
     });
+
+    if (res.status === 429) throw new Error('RATE_LIMIT');
+
+    const text = await res.text();
+    const preview = text.slice(0, 120).replace(/\s+/g, ' ');
+    if (!res.ok) throw new Error(`HTTP ${res.status} ${preview}`);
+
+    try {
+        return JSON.parse(text);
+    }
+    catch (err) {
+        throw new Error(`not JSON: ${preview}`);
+    }
 }
 
 function bulkDownloadFile(url, name) {
